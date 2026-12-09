@@ -1,20 +1,13 @@
 """Small VAE with direct STRING kNN and two selectable training objectives.
 
-Run on the existing internal pilot (requires NumPy and CPU PyTorch):
-    python vae_test.py --input /path/to/vae_internal_pilot_v1 --output /path/to/new_results
-
-The input folder is the output of knn/vae_pilot/prepare.py: data.npz,
-split.json, and neighbors.csv. Gene selection, cell sampling, and STRING edge
-preparation happen there. This script trains once, then compares no shift with
-STRING kNN shifts using that same VAE, controls, and held-out targets. It also
-reports no-change and expression-space kNN baselines. It is an internal pilot,
-not a full-data or cell-eval2 pipeline; it does not read official test data.
+Edit settings.py, then run `python model.py`. Data are prepared by prepare.py.
+The model trains once and compares no shift with STRING kNN shifts using the
+same VAE. It is an internal pilot, not a full-data or cell-eval2 pipeline.
 
 All expression values are log1p library-size-normalized values, not counts.
 Predictions use posterior means and deterministic decoder means. They should
 not be presented as samples from a validated biological cell distribution.
 """
-import argparse
 import csv
 import json
 import math
@@ -24,6 +17,8 @@ import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
+
+import settings
 
 
 class VAE(nn.Module):
@@ -101,30 +96,21 @@ def write_rows(path, rows):
         writer.writerows(rows)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--input', type=Path, required=True, help='Prepared internal pilot directory')
-    parser.add_argument('--output', type=Path, required=True, help='New output directory; must not exist')
-    parser.add_argument('--epochs', type=int, default=20)
-    parser.add_argument('--seed', type=int, default=2026)
-    parser.add_argument('--objective', choices=('standard', 'scgen'), default='standard',
-                        help='Standard negative ELBO or current scGen implementation loss')
-    parser.add_argument('--latent-dim', type=int, default=16)
-    parser.add_argument('--observation-variance', type=float, default=1.0,
-                        help='Standard objective only: fixed Gaussian variance')
-    parser.add_argument('--kl-weight', type=float, default=0.00005,
-                        help='scGen objective only: current scGen code default')
-    args = parser.parse_args()
-    if args.epochs < 1 or args.latent_dim < 1 or not np.isfinite(args.observation_variance) or args.observation_variance <= 0 or not np.isfinite(args.kl_weight) or args.kl_weight < 0:
-        parser.error('epochs, latent size and variance must be positive; KL weight must be nonnegative')
-    if args.output.exists():
-        parser.error('output already exists; choose a new directory')
+def run(input_dir, output_dir, objective, latent_dim, observation_variance, kl_weight, seed, epochs):
+    """Fit one VAE and save both no-shift and STRING-kNN predictions."""
+    input_dir, output_dir = Path(input_dir), Path(output_dir)
+    if objective not in ('standard', 'scgen'):
+        raise ValueError("Objective must be 'standard' or 'scgen'")
+    if epochs < 1 or latent_dim < 1 or not np.isfinite(observation_variance) or observation_variance <= 0 or not np.isfinite(kl_weight) or kl_weight < 0:
+        raise ValueError('Epochs, latent size and variance must be positive; KL weight must be nonnegative')
+    if output_dir.exists():
+        raise ValueError('Output already exists; choose a new directory')
 
-    split = json.loads((args.input / 'split.json').read_text())
+    split = json.loads((input_dir / 'split.json').read_text())
     training, heldout = split['training_targets'], split['heldout_targets']
     if not training or not heldout or len(set(training)) != len(training) or len(set(heldout)) != len(heldout) or set(training) & set(heldout):
         raise ValueError('Training and held-out target names must be unique and disjoint')
-    with np.load(args.input / 'data.npz', allow_pickle=False) as archive:
+    with np.load(input_dir / 'data.npz', allow_pickle=False) as archive:
         data = {key: archive[key].astype(np.float32) for key in
                 ('fit', 'reconstruction', 'heldout', 'fit_controls', 'prediction_controls')}
     fit, check, truth = data['fit'], data['reconstruction'], data['heldout']
@@ -136,24 +122,24 @@ def main():
     genes = fit.shape[-1]
     if any(a.shape[-1] != genes or not np.isfinite(a).all() or not a.size for a in data.values()):
         raise ValueError('All arrays must be nonempty, finite, and share the gene panel')
-    weights, neighbors = neighbor_weights(args.input / 'neighbors.csv', training, heldout)
+    weights, neighbors = neighbor_weights(input_dir / 'neighbors.csv', training, heldout)
 
     # 1. Fit one VAE on training-target cells and training controls only.
-    torch.manual_seed(args.seed)
+    torch.manual_seed(seed)
     torch.set_num_threads(4)
     x_train = np.concatenate([fit.reshape(-1, genes), controls])
     loader = DataLoader(TensorDataset(torch.from_numpy(x_train)), batch_size=128, shuffle=True,
-                        generator=torch.Generator().manual_seed(args.seed))
-    model = VAE(genes, latent=args.latent_dim)
+                        generator=torch.Generator().manual_seed(seed))
+    model = VAE(genes, latent=latent_dim)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
     history = []
-    for epoch in range(args.epochs):
+    for epoch in range(epochs):
         model.train()
         totals = np.zeros(3)
         for (batch,) in loader:
             decoded, mean, log_variance = model(batch)
-            loss, reconstruction, kl = vae_loss(batch, decoded, mean, log_variance, args.objective,
-                                                args.observation_variance, args.kl_weight)
+            loss, reconstruction, kl = vae_loss(batch, decoded, mean, log_variance, objective,
+                                                observation_variance, kl_weight)
             if not torch.isfinite(loss):
                 raise ValueError('Non-finite loss; training stopped')
             optimizer.zero_grad()
@@ -202,24 +188,26 @@ def main():
         for target, error in zip(heldout, np.abs(prediction - observed).mean(axis=1)):
             results.append({'model': name, 'target': target, 'mean_expression_mae': float(error)})
 
-    args.output.mkdir(parents=True, exist_ok=False)
-    write_rows(args.output / 'history.csv', history)
-    write_rows(args.output / 'neighbors.csv', neighbors)
-    write_rows(args.output / 'per_target.csv', results)
-    np.savez_compressed(args.output / 'predicted_means.npz', **predictions)
-    torch.save(model.state_dict(), args.output / 'vae_weights.pt')
-    summary = {'seed': args.seed, 'epochs': args.epochs, 'objective': args.objective, 'latent_dim': args.latent_dim,
-               'observation_variance': args.observation_variance if args.objective == 'standard' else None,
-               'scgen_kl_weight': args.kl_weight if args.objective == 'scgen' else None,
-               'loss': ('Gaussian reconstruction NLL plus KL' if args.objective == 'standard'
+    output_dir.mkdir(parents=True, exist_ok=False)
+    write_rows(output_dir / 'history.csv', history)
+    write_rows(output_dir / 'neighbors.csv', neighbors)
+    write_rows(output_dir / 'per_target.csv', results)
+    np.savez_compressed(output_dir / 'predicted_means.npz', **predictions)
+    torch.save(model.state_dict(), output_dir / 'vae_weights.pt')
+    summary = {'seed': seed, 'epochs': epochs, 'objective': objective, 'latent_dim': latent_dim,
+               'observation_variance': observation_variance if objective == 'standard' else None,
+               'scgen_kl_weight': kl_weight if objective == 'scgen' else None,
+               'loss': ('Gaussian reconstruction NLL plus KL' if objective == 'standard'
                         else '0.5 * summed squared error + 0.5 * kl_weight * KL'),
                'genes': genes, 'training_targets': len(training), 'heldout_targets': len(heldout),
                'mean_expression_mae': {name: float(np.abs(prediction - observed).mean()) for name, prediction in predictions.items()},
                'limitations': 'Internal target split; deterministic decoded means; no PDS, DE, or calibrated cell-distribution evaluation.'}
-    (args.output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    (args.output / 'split.json').write_text(json.dumps(split, indent=2) + '\n')
+    (output_dir / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    (output_dir / 'split.json').write_text(json.dumps(split, indent=2) + '\n')
     print(json.dumps(summary, indent=2))
 
 
 if __name__ == '__main__':
-    main()
+    run(settings.PREPARED_DATA, settings.SINGLE_RUN_OUTPUT, settings.OBJECTIVE,
+        settings.LATENT_DIM, settings.OBSERVATION_VARIANCE, settings.KL_WEIGHT,
+        settings.TRAINING_SEED, settings.EPOCHS)

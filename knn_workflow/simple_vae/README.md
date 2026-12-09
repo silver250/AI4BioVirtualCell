@@ -34,28 +34,25 @@ log-normalized expression, not a raw-count model.
 Use a Python environment with NumPy, pandas, SciPy, AnnData, and PyTorch.
 The existing locked simple-kNN environment does not include PyTorch; install it
 separately in your chosen environment. Keep inputs and results out of Git.
-From `knn_workflow/simple_knn`:
 
-```bash
-python vae_prepare.py --train /path/to/adata_Training.h5ad \
-  --string-info /path/to/9606.protein.info.v12.0.txt.gz \
-  --string-links /path/to/9606.protein.links.v12.0.txt.gz \
-  --output results/vae_input
+1. Open `settings.py` and set the three input paths. The preparation sizes,
+   single-run settings, and search lists are in the same file.
+2. From this folder, run `python prepare.py` once.
+3. Run `python model.py` for one VAE, or `python search.py` for the lists of
+   variants in `settings.py`. To run both objectives once, list one value for
+   each objective and one latent size in the search settings.
 
-python vae_test.py --input results/vae_input --output results/vae_standard \
-  --objective standard --latent-dim 16 --observation-variance 1
+`prepare.py` reuses normalization and direct STRING kNN from the neighboring
+`simple_knn` folder. The VAE files are separate; the KNN folder must remain
+present in the checkout.
 
-python vae_test.py --input results/vae_input --output results/vae_scgen \
-  --objective scgen --latent-dim 16 --kl-weight 0.00005
-```
-
-Every output directory must be new. `vae_prepare.py` defaults to 20 held-out
+Every output directory must be new. Preparation defaults to 20 held-out
 targets, 30 sampled cells per target, 100 controls per group, and 1,000 genes.
 It normalizes by each cell's library size **before** selecting genes. The panel
 uses mean absolute effects from training-target fitting cells only, not the
 held-out targets. The sampled dense training cells and STRING graph still use
 memory; these defaults are not a guarantee for an arbitrary large dataset.
-`--help` shows the available sizes. Input must contain raw integer counts and
+Change the sizes in `settings.py`. Input must contain raw integer counts and
 `obs.target_gene`, including `non-targeting` controls. STRING names must match
 all target names exactly; otherwise preparation stops and reports the problem.
 
@@ -65,13 +62,9 @@ cells may be insufficient to estimate subtle effects reliably.
 
 ## Optional small search
 
-```bash
-python vae_search.py --input results/vae_input --output results/vae_search \
-  --latent-dims 16 32 --variances 0.03125 1 \
-  --kl-weights 0.00005 0.0625 --seeds 2026 --epochs 20
-```
-
-This runs eight combinations and saves every result, including individual
+The search lists in `settings.py` default to latent sizes `[16, 32]`, standard
+variances `[0.03125, 1.0]`, scGen KL weights `[0.00005, 0.0625]`, and one
+training seed. `python search.py` runs eight combinations and saves every result, including individual
 target scores and a comparison CSV. The ranges are starting values. The value
 0.0625 in the scGen convention and variance 0.03125 in the standard-ELBO
 convention have the same relative reconstruction/KL balance, although the
